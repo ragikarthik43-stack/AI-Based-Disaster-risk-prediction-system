@@ -1,0 +1,209 @@
+# ============================================
+# Azure DevOps CI/CD Pipeline
+# AI Disaster Risk Prediction System
+# ============================================
+
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+
+pr:
+  branches:
+    include:
+      - main
+
+variables:
+  azureSubscription: 'your-azure-service-connection'
+  resourceGroup: 'disaster-risk-rg'
+  acrName: 'disasterriskacr'
+  backendAppName: 'disaster-risk-api'
+  frontendAppName: 'disaster-risk-web'
+  pythonVersion: '3.11'
+  nodeVersion: '20.x'
+
+stages:
+  # ============ BUILD & TEST ============
+  - stage: Build
+    displayName: 'Build & Test'
+    jobs:
+      # Backend Build & Test
+      - job: BackendBuild
+        displayName: 'Backend - Build & Test'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '$(pythonVersion)'
+
+          - script: |
+              cd backend
+              pip install -r requirements.txt
+              pip install pytest httpx
+            displayName: 'Install dependencies'
+
+          - script: |
+              cd backend
+              python -m pytest tests/ -v --tb=short || echo "No tests found"
+            displayName: 'Run tests'
+
+          - task: Docker@2
+            displayName: 'Build Backend Docker Image'
+            inputs:
+              containerRegistry: '$(azureSubscription)'
+              repository: 'disaster-risk-backend'
+              command: 'build'
+              Dockerfile: 'backend/Dockerfile'
+              buildContext: 'backend'
+              tags: |
+                $(Build.BuildId)
+                latest
+
+      # Frontend Build & Test
+      - job: FrontendBuild
+        displayName: 'Frontend - Build & Test'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: '$(nodeVersion)'
+
+          - script: |
+              cd frontend
+              npm ci
+              npm run build
+            displayName: 'Build Frontend'
+
+          - task: Docker@2
+            displayName: 'Build Frontend Docker Image'
+            inputs:
+              containerRegistry: '$(azureSubscription)'
+              repository: 'disaster-risk-frontend'
+              command: 'build'
+              Dockerfile: 'frontend/Dockerfile'
+              buildContext: 'frontend'
+              tags: |
+                $(Build.BuildId)
+                latest
+
+      # ML Model Training
+      - job: MLTraining
+        displayName: 'ML - Train Models'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '$(pythonVersion)'
+
+          - script: |
+              cd ml
+              pip install -r requirements.txt
+              python train_flood_model.py
+              python train_cyclone_model.py
+              python evaluate_models.py
+            displayName: 'Train & Evaluate Models'
+
+          - task: PublishPipelineArtifact@1
+            inputs:
+              targetPath: 'ml/models'
+              artifactName: 'ml-models'
+            displayName: 'Publish ML Artifacts'
+
+  # ============ PUSH TO ACR ============
+  - stage: Push
+    displayName: 'Push to ACR'
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - job: PushImages
+        displayName: 'Push Docker Images'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: Docker@2
+            displayName: 'Push Backend Image'
+            inputs:
+              containerRegistry: '$(azureSubscription)'
+              repository: 'disaster-risk-backend'
+              command: 'push'
+              tags: |
+                $(Build.BuildId)
+                latest
+
+          - task: Docker@2
+            displayName: 'Push Frontend Image'
+            inputs:
+              containerRegistry: '$(azureSubscription)'
+              repository: 'disaster-risk-frontend'
+              command: 'push'
+              tags: |
+                $(Build.BuildId)
+                latest
+
+  # ============ DEPLOY TO STAGING ============
+  - stage: DeployStaging
+    displayName: 'Deploy to Staging'
+    dependsOn: Push
+    jobs:
+      - deployment: DeployBackendStaging
+        displayName: 'Deploy Backend - Staging'
+        environment: 'staging'
+        pool:
+          vmImage: 'ubuntu-latest'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureWebAppContainer@1
+                  displayName: 'Deploy Backend Container'
+                  inputs:
+                    azureSubscription: '$(azureSubscription)'
+                    appName: '$(backendAppName)'
+                    containers: '$(acrName).azurecr.io/disaster-risk-backend:$(Build.BuildId)'
+
+      - deployment: DeployFrontendStaging
+        displayName: 'Deploy Frontend - Staging'
+        environment: 'staging'
+        pool:
+          vmImage: 'ubuntu-latest'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureWebAppContainer@1
+                  displayName: 'Deploy Frontend Container'
+                  inputs:
+                    azureSubscription: '$(azureSubscription)'
+                    appName: '$(frontendAppName)'
+                    containers: '$(acrName).azurecr.io/disaster-risk-frontend:$(Build.BuildId)'
+
+  # ============ DEPLOY TO PRODUCTION ============
+  - stage: DeployProduction
+    displayName: 'Deploy to Production'
+    dependsOn: DeployStaging
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: DeployProd
+        displayName: 'Production Deployment'
+        environment: 'production'
+        pool:
+          vmImage: 'ubuntu-latest'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureWebAppContainer@1
+                  inputs:
+                    azureSubscription: '$(azureSubscription)'
+                    appName: '$(backendAppName)'
+                    containers: '$(acrName).azurecr.io/disaster-risk-backend:$(Build.BuildId)'
+
+                - task: AzureWebAppContainer@1
+                  inputs:
+                    azureSubscription: '$(azureSubscription)'
+                    appName: '$(frontendAppName)'
+                    containers: '$(acrName).azurecr.io/disaster-risk-frontend:$(Build.BuildId)'

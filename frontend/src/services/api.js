@@ -1,0 +1,104 @@
+/**
+ * API Service Layer
+ * =================
+ * Axios instance with JWT interceptor for backend communication.
+ */
+
+import axios from 'axios';
+
+const API_BASE_URL = import.meta.env.VITE_API_URL || '/api';
+
+const api = axios.create({
+  baseURL: API_BASE_URL,
+  headers: {
+    'Content-Type': 'application/json',
+  },
+});
+
+// Request interceptor - attach JWT token
+api.interceptors.request.use(
+  (config) => {
+    const token = localStorage.getItem('access_token');
+    if (token) {
+      config.headers.Authorization = `Bearer ${token}`;
+    }
+    return config;
+  },
+  (error) => Promise.reject(error)
+);
+
+// Response interceptor - handle 401 and token refresh
+api.interceptors.response.use(
+  (response) => response,
+  async (error) => {
+    const originalRequest = error.config;
+
+    if (error.response?.status === 401 && !originalRequest._retry) {
+      originalRequest._retry = true;
+
+      const refreshToken = localStorage.getItem('refresh_token');
+      if (refreshToken) {
+        try {
+          const response = await axios.post(`${API_BASE_URL}/auth/refresh`, {
+            refresh_token: refreshToken,
+          });
+
+          const { access_token, refresh_token } = response.data;
+          localStorage.setItem('access_token', access_token);
+          localStorage.setItem('refresh_token', refresh_token);
+
+          originalRequest.headers.Authorization = `Bearer ${access_token}`;
+          return api(originalRequest);
+        } catch (err) {
+          console.error('Token refresh failed', err);
+          // Refresh failed - logout
+          localStorage.removeItem('access_token');
+          localStorage.removeItem('refresh_token');
+          localStorage.removeItem('user');
+          window.location.href = '/login';
+        }
+      } else {
+        window.location.href = '/login';
+      }
+    }
+
+    return Promise.reject(error);
+  }
+);
+
+// ============ Auth API ============
+export const authAPI = {
+  register: (data) => api.post('/auth/register', data),
+  login: (data) => api.post('/auth/login', data),
+  refresh: (refreshToken) => api.post('/auth/refresh', { refresh_token: refreshToken }),
+  getProfile: () => api.get('/auth/me'),
+};
+
+// ============ Prediction API ============
+export const predictionAPI = {
+  predictFlood: (data) => api.post('/predict/flood', data),
+  predictCyclone: (data) => api.post('/predict/cyclone', data),
+  getFeatureImportance: (type) => api.get(`/predict/feature-importance/${type}`),
+};
+
+// ============ Dashboard API ============
+export const dashboardAPI = {
+  getDashboard: () => api.get('/dashboard'),
+};
+
+// ============ History API ============
+export const historyAPI = {
+  getHistory: (params) => api.get('/history', { params }),
+  getFloodHistory: (params) => api.get('/history/flood', { params }),
+  getCycloneHistory: (params) => api.get('/history/cyclone', { params }),
+};
+
+// ============ Alerts API ============
+export const alertsAPI = {
+  getAlerts: (params) => api.get('/alerts', { params }),
+  markRead: (alertId) => api.put(`/alerts/${alertId}/read`, { is_read: true }),
+  markAllRead: () => api.put('/alerts/read-all'),
+  getUnreadCount: () => api.get('/alerts/unread-count'),
+};
+
+export default api;
